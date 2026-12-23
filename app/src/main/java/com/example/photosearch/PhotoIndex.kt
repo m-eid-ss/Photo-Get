@@ -13,19 +13,23 @@ import java.nio.ByteBuffer
 data class Hit(val uri: Uri, val score: Float)
 
 class PhotoIndex(private val context: Context, private val clip: Clip) :
-    SQLiteOpenHelper(context, "index.db", null, 1) {
+    SQLiteOpenHelper(context, "index.db", null, 2) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE photos(id INTEGER PRIMARY KEY, modified INTEGER, vec BLOB)")
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) {}
+    // A different model needs a fresh index
+    override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) {
+        db.execSQL("DROP TABLE IF EXISTS photos")
+        onCreate(db)
+    }
 
     private fun uri(id: Long) =
         ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
 
     /** Indexes new or changed photos and forgets deleted ones. Returns the number that failed. */
-    fun sync(progress: (done: Int, total: Int) -> Unit): Int {
+    fun sync(cancelled: () -> Boolean, progress: (done: Int, total: Int) -> Unit): Int {
         val onDevice = LinkedHashMap<Long, Long>()
         val cursor = context.contentResolver.query(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
@@ -42,10 +46,13 @@ class PhotoIndex(private val context: Context, private val clip: Clip) :
 
         val pending = onDevice.filter { indexed[it.key] != it.value }.toList()
         var failed = 0
-        pending.forEachIndexed { i, (id, modified) ->
+        if (pending.isNotEmpty()) clip.warmUp()
+        for ((i, item) in pending.withIndex()) {
+            if (cancelled()) break
+            val (id, modified) = item
             try {
                 val bitmap = context.contentResolver.loadThumbnail(uri(id), Size(448, 448), null)
-                val vec = clip.embedImage(bitmap)
+                val vec = clip.embedImage(bitmap, false) + clip.embedImage(bitmap, true)
                 bitmap.recycle()
                 val bytes = ByteBuffer.allocate(vec.size * 4)
                 bytes.asFloatBuffer().put(vec)
@@ -68,8 +75,13 @@ class PhotoIndex(private val context: Context, private val clip: Clip) :
         readableDatabase.rawQuery("SELECT id, vec FROM photos", null).use {
             while (it.moveToNext()) {
                 val vec = ByteBuffer.wrap(it.getBlob(1)).asFloatBuffer()
-                var score = 0f
-                for (i in query.indices) score += query[i] * vec.get(i)
+                // Two views per photo: keep the better one
+                var score = -1f
+                for (start in 0 until vec.limit() step query.size) {
+                    var dot = 0f
+                    for (i in query.indices) dot += query[i] * vec.get(start + i)
+                    if (dot > score) score = dot
+                }
                 hits.add(Hit(uri(it.getLong(0)), score))
             }
         }

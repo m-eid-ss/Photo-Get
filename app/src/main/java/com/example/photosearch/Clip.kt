@@ -10,15 +10,17 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import org.json.JSONObject
-import java.io.File
+import java.io.FileInputStream
 import java.nio.FloatBuffer
 import java.nio.LongBuffer
+import java.nio.channels.FileChannel
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
 class Clip(private val context: Context) {
     private val env = OrtEnvironment.getEnvironment()
-    private val vision by lazy { load("vision_model_quantized.onnx") }
+    private val vision by lazy { load("vision_model_q4.onnx") }
     private val text by lazy { load("text_model_quantized.onnx") }
     private val tokenizer by lazy {
         val json = JSONObject(context.assets.open("vocab.json").bufferedReader().readText())
@@ -27,26 +29,37 @@ class Clip(private val context: Context) {
         ClipTokenizer(vocab, context.assets.open("merges.txt").bufferedReader().readLines())
     }
 
-    private fun load(name: String): OrtSession {
-        val file = File(context.filesDir, name)
-        if (!file.exists()) {
-            val tmp = File(context.filesDir, "$name.tmp")
-            context.assets.open(name).use { input -> tmp.outputStream().use { input.copyTo(it) } }
-            check(tmp.renameTo(file)) { "Could not save $name" }
+    /** Maps the model straight from the APK, so no second copy is written to storage. */
+    private fun load(name: String): OrtSession =
+        context.assets.openFd(name).use { fd ->
+            FileInputStream(fd.fileDescriptor).channel.use { channel ->
+                val buffer = channel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
+                env.createSession(buffer, OrtSession.SessionOptions())
+            }
         }
-        return env.createSession(file.absolutePath, OrtSession.SessionOptions())
-    }
 
+    /** Loads the image model now, so a broken model is reported once instead of per photo. */
+    fun warmUp() { vision }
+
+    /** Averages a few phrasings, which is steadier than a single prompt. */
     fun embedText(query: String): FloatArray {
-        val ids = tokenizer.encode(query)
-        OnnxTensor.createTensor(env, LongBuffer.wrap(ids), longArrayOf(1, ids.size.toLong())).use { t ->
-            return run(text, t, "text_embeds")
+        val sum = FloatArray(512)
+        for (prompt in listOf(query, "a photo of $query", "a picture showing $query")) {
+            val ids = tokenizer.encode(prompt)
+            OnnxTensor.createTensor(env, LongBuffer.wrap(ids), longArrayOf(1, ids.size.toLong())).use { t ->
+                val v = run(text, t, "text_embeds")
+                for (i in sum.indices) sum[i] += v[i]
+            }
         }
+        var squares = 0f
+        for (x in sum) squares += x * x
+        return FloatArray(sum.size) { sum[it] / sqrt(squares) }
     }
 
-    fun embedImage(source: Bitmap): FloatArray {
-        // Center crop to a square, then scale to 224x224 (white behind transparency)
-        val side = min(source.width, source.height)
+    /** wholeImage keeps everything (with borders); otherwise the center square is used. */
+    fun embedImage(source: Bitmap, wholeImage: Boolean): FloatArray {
+        // Scale a square region to 224x224 (white behind borders and transparency)
+        val side = if (wholeImage) max(source.width, source.height) else min(source.width, source.height)
         val left = (source.width - side) / 2
         val top = (source.height - side) / 2
         val square = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
