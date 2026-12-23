@@ -1,34 +1,25 @@
-
 name: Build APK
-
 on: [push, workflow_dispatch]
-
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
+        with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.11.1'
-
+        with: { gradle-version: '8.11.1' }
       - name: Download AI model
         run: |
-          B=https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main
+          B=https://huggingface.co/Xenova/clip-vit-base-patch16/resolve/main
           A=app/src/main/assets
           mkdir -p $A
-          for f in onnx/vision_model_quantized.onnx onnx/text_model_quantized.onnx vocab.json merges.txt; do
+          for f in onnx/text_model_quantized.onnx vocab.json merges.txt; do
             curl -fL --retry 3 -o $A/$(basename $f) $B/$f
           done
-
+          curl -fL --retry 3 -o $A/vision_model_q4.onnx $B/onnx/vision_model_q4.onnx ||
+            curl -fL --retry 3 -o $A/vision_model_q4.onnx $B/onnx/vision_model_quantized.onnx
       - run: gradle assembleDebug --no-daemon
-
       - uses: actions/upload-artifact@v4
         with:
           name: PhotoSearch-apk
