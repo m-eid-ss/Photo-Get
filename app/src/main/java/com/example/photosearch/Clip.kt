@@ -34,7 +34,11 @@ class Clip(private val context: Context) {
         context.assets.openFd(name).use { fd ->
             FileInputStream(fd.fileDescriptor).channel.use { channel ->
                 val buffer = channel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
-                env.createSession(buffer, OrtSession.SessionOptions())
+                env.createSession(buffer, OrtSession.SessionOptions().apply {
+                    // Up to 4 threads: the slow efficiency cores tend to hold back the fast ones
+                    setIntraOpNumThreads(min(4, Runtime.getRuntime().availableProcessors()))
+                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                })
             }
         }
 

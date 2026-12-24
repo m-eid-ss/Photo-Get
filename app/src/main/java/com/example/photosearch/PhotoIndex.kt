@@ -9,6 +9,8 @@ import android.net.Uri
 import android.provider.MediaStore
 import android.util.Size
 import java.nio.ByteBuffer
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 
 data class Hit(val uri: Uri, val score: Float)
 
@@ -46,25 +48,55 @@ class PhotoIndex(private val context: Context, private val clip: Clip) :
 
         val pending = onDevice.filter { indexed[it.key] != it.value }.toList()
         var failed = 0
-        if (pending.isNotEmpty()) clip.warmUp()
-        for ((i, item) in pending.withIndex()) {
-            if (cancelled()) break
-            val (id, modified) = item
-            try {
-                val bitmap = context.contentResolver.loadThumbnail(uri(id), Size(448, 448), null)
-                val vec = clip.embedImage(bitmap, false) + clip.embedImage(bitmap, true)
-                bitmap.recycle()
-                val bytes = ByteBuffer.allocate(vec.size * 4)
-                bytes.asFloatBuffer().put(vec)
-                writableDatabase.replace("photos", null, ContentValues().apply {
-                    put("id", id)
-                    put("modified", modified)
-                    put("vec", bytes.array())
-                })
-            } catch (e: Exception) {
-                failed++
+        if (pending.isEmpty()) return 0
+        clip.warmUp()
+        var done = 0
+        // Decoding runs on several threads so the model never waits for the next photo
+        val decoders = Executors.newFixedThreadPool(3)
+        try {
+            for (chunk in pending.chunked(12)) {
+                if (cancelled()) break
+                val bitmaps = chunk.map { (id, _) ->
+                    decoders.submit(Callable {
+                        runCatching { context.contentResolver.loadThumbnail(uri(id), Size(448, 448), null) }.getOrNull()
+                    })
+                }
+                val rows = ArrayList<ContentValues>()
+                for ((n, item) in chunk.withIndex()) {
+                    if (cancelled()) break
+                    val (id, modified) = item
+                    try {
+                        val bitmap = bitmaps[n].get() ?: error("decode failed")
+                        var vec = clip.embedImage(bitmap, false)
+                        // A nearly square photo loses little when cropped, so one view is enough
+                        val long = maxOf(bitmap.width, bitmap.height)
+                        val short = minOf(bitmap.width, bitmap.height)
+                        if (long > short * 1.15f) vec += clip.embedImage(bitmap, true)
+                        bitmap.recycle()
+                        val bytes = ByteBuffer.allocate(vec.size * 4)
+                        bytes.asFloatBuffer().put(vec)
+                        rows.add(ContentValues().apply {
+                            put("id", id)
+                            put("modified", modified)
+                            put("vec", bytes.array())
+                        })
+                    } catch (e: Exception) {
+                        failed++
+                    }
+                    progress(++done, pending.size)
+                }
+                // One write per chunk is much cheaper than one per photo
+                val db = writableDatabase
+                db.beginTransaction()
+                try {
+                    for (row in rows) db.replace("photos", null, row)
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
             }
-            progress(i + 1, pending.size)
+        } finally {
+            decoders.shutdown()
         }
         return failed
     }
